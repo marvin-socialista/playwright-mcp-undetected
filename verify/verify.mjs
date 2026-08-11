@@ -48,7 +48,13 @@ const send = (method, params) => {
   })
 }
 const text = r => (r.content ?? []).map(c => c.text ?? '').join('\n')
-const call = (name, a) => send('tools/call', { name, arguments: a }).then(text)
+// Tool errors come back as content, not as a JSON-RPC error, so they have to be
+// caught here or a failed call reads as a successful one.
+const call = async (name, a) => {
+  const out = text(await send('tools/call', { name, arguments: a }))
+  if (/^### Error/m.test(out)) throw new Error(`${name}: ${out.replace(/\s+/g, ' ').slice(0, 150)}`)
+  return out
+}
 const evaluate = async fn => {
   const out = await call('browser_evaluate', { function: fn })
   const m = out.match(/### Result\n([\s\S]*?)\n### /)
@@ -141,33 +147,65 @@ record('stack cost vs call depth', probes.stackCostR2 < 0.3, `r2 ${probes.stackC
 record('navigator.webdriver', probes.webdriver === false, String(probes.webdriver))
 record('console.log looks native', /function log\(\) \{ \[native code\] \}/.test(probes.consoleLogSource), probes.consoleLogSource)
 
-// 2. Live verdicts.
-await call('browser_navigate', { url: 'https://deviceandbrowserinfo.com/are_you_a_bot' })
-const dbi = await evaluate(waitFor(`/isBot/.test(document.body.innerText)`, `(() => {
+// 2. Live verdicts. These are third-party pages: they redirect, hydrate and go
+// down, so a check that cannot complete is reported as one failed check rather
+// than being allowed to take the whole run with it.
+const evaluateRetry = async (fn, tries = 3) => {
+  let last
+  for (let i = 0; i < tries; i++) {
+    try { return await evaluate(fn) } catch (e) {
+      last = e
+      if (!/context was destroyed|context or browser has been closed/i.test(e.message)) break
+      await new Promise(r => setTimeout(r, 1500))
+    }
+  }
+  throw last
+}
+const site = async (label, url, fn, judge) => {
+  try {
+    await call('browser_navigate', { url })
+    const v = await evaluateRetry(fn)
+    const [pass, detail] = judge(v)
+    record(label, pass, detail)
+  } catch (e) {
+    record(label, false, 'could not read the page: ' + e.message.slice(0, 90))
+  }
+}
+
+await site('deviceandbrowserinfo', 'https://deviceandbrowserinfo.com/are_you_a_bot',
+  waitFor(`/isBot/.test(document.body.innerText)`, `(() => {
   const t = document.body.innerText
   const pick = k => (t.match(new RegExp('"' + k + '":\\\\s*(true|false)')) || [])[1]
   return { headline: (t.match(/You are[^\\n]*/) || [''])[0], isBot: pick('isBot'),
            cdp: pick('isAutomatedWithCDP'), cdpWorker: pick('isAutomatedWithCDPInWebWorker'),
            timing: pick('hasInconsistentTimingResolution') }
-})()`))
-record('deviceandbrowserinfo', dbi.isBot === 'false', `${dbi.headline || '?'} (cdp ${dbi.cdp}, worker ${dbi.cdpWorker}, timing ${dbi.timing})`)
+})()`),
+  d => [d.isBot === 'false', `${d.headline || '?'} (cdp ${d.cdp}, worker ${d.cdpWorker}, timing ${d.timing})`])
 
-await call('browser_navigate', { url: 'https://bot.sannysoft.com/' })
-const sanny = await evaluate(waitFor(`document.querySelectorAll('tr').length > 5`, `(() => {
+await site('bot.sannysoft.com', 'https://bot.sannysoft.com/',
+  waitFor(`document.querySelectorAll('tr').length > 5`, `(() => {
   const rows = [...document.querySelectorAll('tr')].map(r => r.innerText.replace(/\\s+/g, ' ').trim())
   return { failed: rows.filter(r => /failed/i.test(r)).slice(0, 5), total: rows.length }
-})()`))
-record('bot.sannysoft.com', sanny.failed.length === 0, sanny.failed.length ? sanny.failed.join(' | ') : `${sanny.total} rows, none failed`)
+})()`),
+  s => [s.failed.length === 0, s.failed.length ? s.failed.join(' | ') : `${s.total} rows, none failed`])
 
-await call('browser_navigate', { url: 'https://www.browserscan.net/bot-detection' })
-const bscan = await evaluate(waitFor(`/Normal|Robot|Abnormal/i.test(document.body.innerText)`,
-  `((document.body.innerText.match(/Test Results:\\s*\\n?\\s*(\\w+)/i) || [])[1] || 'unknown')`))
-record('browserscan.net', /normal/i.test(bscan), String(bscan))
+// This page explains what "Normal bots" are further down, so the verdict has to
+// be read next to the "Test Results:" header or the wait finishes too early.
+const bscanVerdict = `(() => {
+  const t = document.body.innerText
+  const i = t.indexOf('Test Results:')
+  if (i < 0) return ''
+  const m = t.slice(i, i + 40).match(/\\b(Normal|Robot|Abnormal)\\b/)
+  return m ? m[1] : ''
+})()`
+await site('browserscan.net', 'https://www.browserscan.net/bot-detection',
+  waitFor(`${bscanVerdict} !== ''`, `(${bscanVerdict} || 'unknown')`),
+  v => [/normal/i.test(v), String(v)])
 
-await call('browser_navigate', { url: 'https://nowsecure.nl/' })
-const nowsecure = await evaluate(waitFor(`document.readyState === 'complete'`,
-  `({ title: document.title, ok: /nowsecure/i.test(document.body.innerText) })`))
-record('nowsecure.nl (Cloudflare)', nowsecure.ok === true, nowsecure.title || 'no title')
+await site('nowsecure.nl (Cloudflare)', 'https://nowsecure.nl/',
+  waitFor(`document.readyState === 'complete'`,
+    `({ title: document.title, ok: /nowsecure/i.test(document.body.innerText) })`),
+  n => [n.ok === true, n.title || 'no title'])
 
 try { await call('browser_navigate', { url: 'about:blank' }) } catch {}
 srv.kill()

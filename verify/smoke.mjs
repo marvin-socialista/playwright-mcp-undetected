@@ -47,7 +47,13 @@ const send = (method, params) => {
 }
 const raw = (name, a) => send('tools/call', { name, arguments: a })
 const text = r => (r.content ?? []).map(c => c.text ?? '').join('\n')
-const call = (name, a) => raw(name, a).then(text)
+// The server reports tool errors as content rather than as a JSON-RPC error,
+// so a bad call looks like a successful one unless you check for this.
+const call = async (name, a) => {
+  const out = text(await raw(name, a))
+  if (/^### Error/m.test(out)) throw new Error(`${name}: ${out.replace(/\s+/g, ' ').slice(0, 150)}`)
+  return out
+}
 const value = out => { const m = out.match(/### Result\n([\s\S]*?)\n### /); return m ? m[1] : out }
 
 const results = []
@@ -76,7 +82,8 @@ await check('click by snapshot ref', async () => {
   const snap = await call('browser_snapshot', {})
   const m = snap.match(/link[^\n]*\[ref=([^\]]+)\]/)
   if (!m) throw new Error('no link ref in snapshot')
-  await call('browser_click', { element: 'the More information link', ref: m[1] })
+  // "target" takes the ref, "element" is only the human-readable description.
+  await call('browser_click', { element: 'the link in the page body', target: m[1] })
   let host = ''
   for (let i = 0; i < 10; i++) {
     await call('browser_wait_for', { time: 1 })
