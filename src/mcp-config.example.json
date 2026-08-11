@@ -1,0 +1,8 @@
+{
+  "_comment": "install.sh writes this file with absolute paths into the install prefix. In extension mode Playwright launches nothing, so launchOptions, userDataDir and contextOptions are ignored. initScript is the one hook that still applies.",
+  "browser": {
+    "initScript": [
+      "/absolute/path/to/cdp-mask.js"
+    ]
+  }
+}

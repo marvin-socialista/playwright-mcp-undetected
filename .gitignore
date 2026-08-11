@@ -1,0 +1,7 @@
+node_modules/
+package-lock.json
+*.log
+.DS_Store
+
+# Playwright MCP writes session output next to wherever it was run
+.playwright-mcp/
