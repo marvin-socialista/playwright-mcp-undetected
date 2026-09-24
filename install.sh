@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Install a pinned Playwright MCP, patch out the Runtime.enable leak, and write
-# a config that loads the console mask. See README.md for what and why.
+# Install a pinned Playwright MCP, patch out the Runtime.enable leak, make file
+# uploads work in extension mode, and write a config that loads the console mask.
+# See README.md for what and why.
 set -euo pipefail
 
 PREFIX="${PREFIX:-$HOME/.playwright-mcp-undetected}"
@@ -31,6 +32,7 @@ echo "==> installing into $PREFIX"
 mkdir -p "$PREFIX"
 cp "$HERE/src/cdp-mask.js" "$PREFIX/cdp-mask.js"
 cp "$HERE/src/patch-runtime-toggle.mjs" "$PREFIX/patch-runtime-toggle.mjs"
+cp "$HERE/src/patch-extension-upload.mjs" "$PREFIX/patch-extension-upload.mjs"
 
 cd "$PREFIX"
 [ -f package.json ] || npm init -y >/dev/null
@@ -41,7 +43,10 @@ BUNDLE="$PREFIX/node_modules/playwright-core/lib/coreBundle.js"
 [ -f "$BUNDLE" ] || { echo "coreBundle.js not found, this Playwright build has a different layout" >&2; exit 1; }
 
 echo "==> patching $BUNDLE"
+# Order matters: the toggle rewrites the bundle from the pristine copy, the upload
+# patch edits it in place afterwards.
 node "$PREFIX/patch-runtime-toggle.mjs" "$BUNDLE"
+node "$PREFIX/patch-extension-upload.mjs" "$BUNDLE"
 
 cat > "$PREFIX/mcp-config.json" <<JSON
 {

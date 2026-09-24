@@ -29,13 +29,13 @@ If any check fails, say so and stop. Do not improvise a workaround, and in parti
 It is idempotent. It will:
 
 - create `~/.playwright-mcp-undetected` (override with `PREFIX=...`)
-- copy `cdp-mask.js` and `patch-runtime-toggle.mjs` there
+- copy `cdp-mask.js`, `patch-runtime-toggle.mjs` and `patch-extension-upload.mjs` there
 - `npm i @playwright/mcp@0.0.79` (override with `MCP_VERSION=...`)
-- apply the Runtime toggle patch to `node_modules/playwright-core/lib/coreBundle.js`
+- apply the Runtime toggle patch to `node_modules/playwright-core/lib/coreBundle.js`, then the upload patch (that order, the first rewrites the bundle from its pristine copy)
 - write `mcp-config.json` with an absolute path to `cdp-mask.js`
 - print the `claude mcp add` command for step 3
 
-**If the patch step fails** with `marker not found`, the Playwright version in that MCP release has moved the code. Do not try to force it. Report the failure, and tell the user their options: pin to `0.0.79` (`MCP_VERSION=0.0.79 ./install.sh`), or update `src/patch-runtime-toggle.mjs` against the new layout. Half a patch is worse than none.
+**If a patch step fails** with `marker not found`, the Playwright version in that MCP release has moved the code. Do not try to force it. Report the failure, and tell the user their options: pin to `0.0.79` (`MCP_VERSION=0.0.79 ./install.sh`), or update the failing patcher in `src/` against the new layout. Half a patch is worse than none.
 
 ## Step 2. Get the pairing token (optional but recommended)
 
@@ -76,6 +76,7 @@ Report the real output. If `verify.mjs` says a probe is still true, say so plain
 - Is the server actually running the patched build, not `npx @playwright/mcp@latest`? Check `claude mcp get playwright-ext`.
 - Did `--config` reach the server, so `cdp-mask.js` is loaded? Init scripts only apply to documents loaded after connecting, so a tab that was already open needs a reload.
 - Did the patch apply? `grep -c _rbRuntimeEnable ~/.playwright-mcp-undetected/node_modules/playwright-core/lib/coreBundle.js` should be 3.
+- If only the `file upload` smoke check fails with `DOM.setFileInputFiles: Not allowed`, the upload patch is missing: `grep -c 'isLocal: false, timeout: 0, noDefaults' ~/.playwright-mcp-undetected/node_modules/playwright-core/lib/coreBundle.js` should be 1.
 
 ---
 
@@ -86,7 +87,8 @@ Report the real output. If `verify.mjs` says a probe is still true, say so plain
   // browser_evaluate
   () => window[Object.getOwnPropertySymbols(window).find(s => s.description === 'pwlog')]()
   ```
-- **The build is pinned.** It no longer follows `@latest`. Updating means `npm i @playwright/mcp@<version>` in the prefix, then re-running the patcher. Mention this whenever Playwright versions come up later.
+- **The build is pinned.** It no longer follows `@latest`. Updating means `npm i @playwright/mcp@<version>` in the prefix, then re-running both patchers, `patch-runtime-toggle.mjs` first. Mention this whenever Playwright versions come up later.
+- **File uploads work, within limits.** `browser_file_upload` needs absolute paths under the directory the session was started in, at most 50 MiB per call, and no whole-directory inputs. If a click times out waiting for an element to be stable, the attached tab is in the background: `browser_tabs select` it first.
 - **This drives their real, logged-in browser.** Navigation happens in their own window and a shared tab carries their sessions. Say which browser you are using when you use it.
 - **What is not covered:** IP reputation, TLS and HTTP/2 fingerprints, behavioural signals, CAPTCHAs. If a site blocks anyway, say that it is blocked. Do not start faking timers, hardware values or fingerprints on top: fabricating values that contradict the real machine is what creates new tells, and it undoes the entire point of driving a genuine browser.
 

@@ -19,7 +19,10 @@
 //
 // Usage, after every `npm i @playwright/mcp@...` in this folder:
 //   node patch-runtime-toggle.mjs node_modules/playwright-core/lib/coreBundle.js
-// Revert by restoring coreBundle.prepatch.js over coreBundle.js.
+//   node patch-extension-upload.mjs node_modules/playwright-core/lib/coreBundle.js
+// in that order: this script rewrites coreBundle.js from the pristine copy, so it
+// drops the upload patch, which is why that one runs second.
+// Revert both by restoring coreBundle.prepatch.js over coreBundle.js.
 import { readFileSync, writeFileSync, copyFileSync, existsSync } from 'node:fs'
 
 const bundle = process.argv[2]
@@ -45,17 +48,23 @@ s = s.replace(navMarker, `      async _rbRuntimeEnable() {
         if (this._rbDisableTimer) { clearTimeout(this._rbDisableTimer); this._rbDisableTimer = void 0; }
         this._rbRuntimeOn = true;
         try { await this._client.send("Runtime.enable", {}); } catch (e) { this._rbRuntimeOn = false; return; }
-        this._rbScheduleDisable(120);
+        // Every context that exists has been announced by the time enable returns, so
+        // close at once. Only wait when the utility world is still missing, which
+        // happens on initial page creation, while the page is paused anyway.
+        this._rbScheduleDisable(this._rbContextsSeen >= 2 ? 0 : 120);
       }
       _rbScheduleDisable(delay) {
         if (!this._rbRuntimeOn) return;
         if (this._rbDisableTimer) clearTimeout(this._rbDisableTimer);
-        this._rbDisableTimer = setTimeout(() => {
+        this._rbDisableTimer = void 0;
+        const off = () => {
           this._rbDisableTimer = void 0;
           if (!this._rbRuntimeOn) return;
           this._rbRuntimeOn = false;
           try { this._client._sendMayFail("Runtime.disable"); } catch (e) {}
-        }, delay);
+        };
+        if (delay <= 0) off();
+        else this._rbDisableTimer = setTimeout(off, delay);
       }
       _onFrameNavigated(framePayload, initial) {
         if (this._eventBelongsToStaleFrame(framePayload.id))
@@ -71,6 +80,44 @@ s = s.replace(ctxMarker, `        this._contextIdToContext.set(contextPayload.id
         this._rbContextsSeen = (this._rbContextsSeen || 0) + 1;
         this._rbScheduleDisable(this._rbContextsSeen >= 2 ? 0 : 60);
       }`)
+
+// 4. Dedicated workers. Stock Playwright enables Runtime on every worker session and
+//    never turns it off, so a probe inside a worker still sees the debugger (measured
+//    2026-09-11: isAutomatedWithCDPInWebWorker on every load). Enable, and once the
+//    worker's context has been announced disable again, and only then let it run.
+//    Commands on one session are handled in order, so the worker script starts with
+//    Runtime already off. The timeout covers a context that only appears on resume.
+const workerMarker = `        session2._sendMayFail("Runtime.enable");
+        this._crPage._networkManager.addSession(session2, this._page.frameManager.frame(event.targetInfo.parentFrameId ?? this._targetId) ?? void 0).catch(() => {
+        });
+        session2._sendMayFail("Runtime.runIfWaitingForDebugger");`
+if (!s.includes(workerMarker)) throw new Error('worker marker not found, Playwright layout changed')
+s = s.replace(workerMarker, `        session2._sendMayFail("Runtime.enable");
+        this._crPage._networkManager.addSession(session2, this._page.frameManager.frame(event.targetInfo.parentFrameId ?? this._targetId) ?? void 0).catch(() => {
+        });
+        let rbResumed = false;
+        const rbResume = () => { if (rbResumed) return; rbResumed = true; session2._sendMayFail("Runtime.runIfWaitingForDebugger"); };
+        session2.once("Runtime.executionContextCreated", () => { session2._sendMayFail("Runtime.disable"); rbResume(); });
+        setTimeout(rbResume, 100);`)
+
+// 5. Service workers, same treatment, including the restart after a crash.
+const swMarker = `        session2.send("Runtime.enable", {}).catch((e) => {
+        });
+        session2.send("Runtime.runIfWaitingForDebugger").catch((e) => {
+        });
+        session2.on("Inspector.targetReloadedAfterCrash", () => {
+          session2._sendMayFail("Runtime.runIfWaitingForDebugger", {});
+        });`
+if (!s.includes(swMarker)) throw new Error('service worker marker not found, Playwright layout changed')
+s = s.replace(swMarker, `        const rbStart = () => {
+          let rbResumed = false;
+          const rbResume = () => { if (rbResumed) return; rbResumed = true; session2._sendMayFail("Runtime.runIfWaitingForDebugger", {}); };
+          session2.once("Runtime.executionContextCreated", () => { session2._sendMayFail("Runtime.disable"); rbResume(); });
+          session2._sendMayFail("Runtime.enable", {});
+          setTimeout(rbResume, 100);
+        };
+        rbStart();
+        session2.on("Inspector.targetReloadedAfterCrash", rbStart);`)
 
 writeFileSync(bundle, s)
 console.log('patched: Runtime enable/disable toggle installed in ' + bundle)

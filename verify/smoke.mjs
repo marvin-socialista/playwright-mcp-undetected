@@ -1,11 +1,11 @@
 // Did anything break? Exercises the tools that matter through the installed
 // server: navigate, evaluate, evaluate after navigation, snapshot, refs, click,
-// screenshot, tabs, and the in-page console buffer that replaces
+// screenshot, tabs, file upload, and the in-page console buffer that replaces
 // browser_console_messages.
 //
 //   node verify/smoke.mjs [--cli /path/to/@playwright/mcp/cli.js]
 import { spawn } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, writeFileSync, unlinkSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
@@ -104,6 +104,28 @@ await check('screenshot', async () => {
   const img = (r.content ?? []).find(c => c.type === 'image')
   if (!img?.data) throw new Error('no image returned')
   return Math.round(img.data.length / 1024) + ' KB'
+})
+await check('file upload', async () => {
+  // Without patch-extension-upload.mjs this fails with "DOM.setFileInputFiles:
+  // Not allowed". The file has to sit in the working directory, since the server
+  // refuses paths outside its workspace.
+  const file = join(process.cwd(), '.smoke-upload.txt')
+  writeFileSync(file, 'smoke-upload')
+  try {
+    await call('browser_evaluate', { function: `() => {
+      const i = document.createElement('input'); i.type = 'file'; i.id = 'smoke-upload'
+      i.addEventListener('change', () => i.files[0].text().then(t => { i.dataset.got = t }))
+      document.body.prepend(i); return 1 }` })
+    await call('browser_click', { element: 'the injected file input', target: '#smoke-upload' })
+    await call('browser_file_upload', { paths: [file] })
+    let got = ''
+    for (let i = 0; i < 10 && !got.includes('smoke-upload'); i++) {
+      await call('browser_wait_for', { time: 0.5 })
+      got = value(await call('browser_evaluate', { function: `() => document.getElementById('smoke-upload').dataset.got ?? ''` }))
+    }
+    if (!got.includes('smoke-upload')) throw new Error('page did not receive the file: ' + got.slice(0, 80))
+    return 'bytes arrived in the page'
+  } finally { unlinkSync(file) }
 })
 await check('tabs', async () => {
   const out = await call('browser_tabs', { action: 'list' })

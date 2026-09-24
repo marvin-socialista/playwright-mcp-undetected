@@ -72,7 +72,7 @@ node verify/attribution.mjs
 
 ## The fix
 
-Two parts, both in `src/`.
+Two parts against detection, plus one that makes file uploads work, all in `src/`.
 
 ### 1. `cdp-mask.js`, an init script
 
@@ -93,6 +93,24 @@ Why ported: rebrowser's patcher edits `lib/server/chromium/crPage.js`, and curre
 
 Why a toggle and not a removal: **deleting `Runtime.enable` outright breaks 7 of 10 tools**, measured. Playwright learns its execution contexts from those events, so evaluate, snapshot, screenshot and console all time out. Only navigation survives.
 
+The window is kept as short as it can be. Once both the main world and Playwright's utility world have reported in, which is normally already the case by the time `Runtime.enable` returns, it closes at once. The 120 ms fallback only remains for the initial page, which is paused at that point anyway. An earlier version always rescheduled the disable to 120 ms, and since it reopens on every frame navigation, iframes included, `Runtime` was on for exactly the moment a detector's own iframe ran its probes.
+
+Workers get the same treatment. Stock Playwright enables `Runtime` on every dedicated and service worker and never turns it off, so a probe inside a worker still saw the debugger. The patch enables it, waits for the worker's context to be announced, disables it, and only then lets the worker script start. Commands on one session run in order, so the worker never runs with `Runtime` on.
+
+### 3. `patch-extension-upload.mjs`, file uploads in extension mode
+
+Stock `--extension` mode fails every `browser_file_upload` with:
+
+```
+fileChooser.setFiles: Protocol error (DOM.setFileInputFiles): Not allowed
+```
+
+That "Not allowed" comes from Chrome, not Playwright. `DOM.setFileInputFiles` reads local files on the browser side, and Chrome refuses it for every `chrome.debugger` client, so that an extension cannot read arbitrary files through DevTools. No patch on the Playwright side can lift that.
+
+What can be changed is which route Playwright takes. The extension connects with `connectOverCDP(..., { isLocal: true })`, which tells Playwright the browser shares its filesystem, so it hands Chrome the paths. The patch flips that to `isLocal: false`, which is simply true here: the browser sits on the far side of a relay. Playwright then takes the route it already uses for remote browsers: read the file in the server process, ship the bytes, build a `File` in the page with `DataTransfer`, assign `input.files` and fire `input` and `change`. Nothing else in the bundle reads that flag.
+
+Limits, all inherited from that route: 50 MiB per call, summed over the files. `browser_drop` with file paths shares that cap. `webkitdirectory` inputs (whole-directory uploads) still need `DOM.setFileInputFiles` and stay unsupported.
+
 ### Result
 
 Six page loads out of six on the finished setup:
@@ -103,7 +121,9 @@ You are human!   isBot false   isAutomatedWithCDP false
                  hasInconsistentTimingResolution false      all 22 signals false
 ```
 
-`bot.sannysoft.com` stays clean, `nowsecure.nl` passes its Cloudflare challenge, CreepJS reports 0% headless and 0% stealth, and browserscan.net says Normal.
+`bot.sannysoft.com` stays clean, CreepJS reports 0% headless and 0% stealth, and browserscan.net says Normal. `nowsecure.nl` loads too, although as of 11 September 2026 it no longer serves a Cloudflare challenge at all, so that one proves little.
+
+Re-measured on 24 September 2026 with the worker fix and the shorter window, through `verify/verify.mjs`: both console probes false, stack cost r² 0.05, deviceandbrowserinfo "You are human!", sannysoft 58 rows clean, browserscan Normal.
 
 ---
 
@@ -137,7 +157,7 @@ Then say: *"Read CLAUDE.md and set this up for me."*
 ./install.sh
 ```
 
-It installs a pinned `@playwright/mcp` into `~/.playwright-mcp-undetected`, applies the patch, writes an MCP config that points at `cdp-mask.js`, and prints the exact `claude mcp add` command to register it.
+It installs a pinned `@playwright/mcp` into `~/.playwright-mcp-undetected`, applies both patches, writes an MCP config that points at `cdp-mask.js`, and prints the exact `claude mcp add` command to register it.
 
 Then restart your MCP client so it picks up the new server.
 
@@ -178,11 +198,14 @@ node verify/attribution.mjs # proves the cause, works without installing anythin
 cd ~/.playwright-mcp-undetected
 npm i @playwright/mcp@<version>
 node patch-runtime-toggle.mjs node_modules/playwright-core/lib/coreBundle.js
+node patch-extension-upload.mjs node_modules/playwright-core/lib/coreBundle.js
 ```
 
-The patcher asserts on three anchors and refuses rather than half-patching if Playwright's layout moves. `coreBundle.prepatch.js` beside it is the pristine copy, restore it to revert. To drop the whole thing, point your MCP server back at `npx -y @playwright/mcp@latest`.
+In that order: the first rewrites the bundle from the pristine copy, the second edits it in place and is a no-op when already applied. Both patchers assert on their anchors and refuse rather than half-patching if Playwright's layout moves. `coreBundle.prepatch.js` beside them is the pristine copy, restore it to revert both. To drop the whole thing, point your MCP server back at `npx -y @playwright/mcp@latest`.
 
-**A theoretical race.** Technique 3 has a short window at document start where `Runtime` is on. The mask closes the console probe deterministically regardless, and the stack-cost probe measured clean six times out of six, but a detector that probes in the first milliseconds of a document could still see it. Technique 1 from rebrowser (a binding in the main world) has no window at all and would be the better port if someone wants to do it.
+**File uploads need a path in the working directory.** The MCP server's own workspace check refuses a path outside the directory the session was started in ("File access denied"), before any of the above runs. Separately, in extension mode `browser_click` and `browser_hover` can time out "waiting for element to be ... stable" when the attached tab is in the background, because Chrome stops animation frames there. `browser_tabs select` on that tab brings it forward.
+
+**A theoretical race.** Technique 3 has a short window at document start where `Runtime` is on, now only until the new document's contexts have announced themselves. The mask closes the console probe deterministically regardless, and the stack-cost probe measures clean, but a detector that probes in the first milliseconds of a document could still see it. Technique 1 from rebrowser (a binding in the main world) has no window at all and would be the better port if someone wants to do it.
 
 ---
 
